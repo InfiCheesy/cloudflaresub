@@ -126,6 +126,16 @@ function isPlausibleHost(server) {
   return /^[a-zA-Z0-9_]([a-zA-Z0-9_-]*[a-zA-Z0-9_])?(\.[a-zA-Z0-9_]([a-zA-Z0-9_-]*[a-zA-Z0-9_])?)*$/.test(s);
 }
 
+// A hostname (not an IP literal): the shape that carries a routing
+// identity worth pinning host/sni to when the server is swapped for a
+// preferred endpoint. Single-label names are excluded — they are
+// intranet shorthand, never a CDN front.
+function isDomainName(server) {
+  const s = String(server || '');
+  return isPlausibleHost(s) && s.includes('.') && !s.includes(':')
+    && !/^\d{1,3}(\.\d{1,3}){3}$/.test(s);
+}
+
 const MAX_MIXED_SOURCES = 5;
 
 // Split the mixed preferred-IP box into its lines, tagged by kind.
@@ -1018,6 +1028,255 @@ function endpointNamePart(ep) {
   return ep.port ? `${host}:${ep.port}` : host;
 }
 
+function swapIdentity(node, ep, options, value) {
+  if (value && value !== node.server) return value;
+  if (isDomainName(node.server)) return node.server;
+  return options.keepOriginalHost ? value : ep.server;
+}
+
+
+// ---- HTTP/3 feasibility of preferred endpoints ---------------------------
+// Judged only when a base node actually asks for h3 (alpn contains h3).
+// h3 over a preferred endpoint is finicky: QUIC listens on UDP 443 only
+// (the alternate TCP ports in preferred lists serve no QUIC), a
+// CDN-fronted node routes by SNI/Host at the edge so the dialed address
+// must be a real edge address of that CDN, and a preferred DOMAIN is
+// only as good as whatever it resolves to today. The verdict is
+// server-side theory — whether the owner's own broadband passes UDP 443
+// cannot be probed from here — so levels are ok/warn/bad with reasons,
+// never a hard refusal. Ranges are Cloudflare's published lists
+// (cloudflare.com/ips, fetched 2026-12-12); they change rarely, and a
+// stale list only skews the advice, never the generated nodes.
+const CF_IPV4_RANGES = [
+  '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+  '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+  '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+  '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+];
+const CF_IPV6_RANGES = [
+  '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32',
+  '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
+];
+
+function ipv4ToInt(ip) {
+  const parts = String(ip || '').split('.');
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const part of parts) {
+    const v = Number(part);
+    if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+    n = n * 256 + v;
+  }
+  return n;
+}
+
+function ipv4InCidr(ip, cidr) {
+  const slash = cidr.indexOf('/');
+  const bits = Number(cidr.slice(slash + 1));
+  const a = ipv4ToInt(ip);
+  const b = ipv4ToInt(cidr.slice(0, slash));
+  if (a === null || b === null) return false;
+  if (bits === 0) return true;
+  const mask = (0xffffffff << (32 - bits)) >>> 0;
+  return (a & mask) === (b & mask);
+}
+
+function ipv6Groups(ip) {
+  const s = String(ip || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const parse = (part) => (part === ''
+    ? []
+    : part.split(':').map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN)));
+  if (halves.length === 2) {
+    const left = parse(halves[0]);
+    const right = parse(halves[1]);
+    if (left.some(Number.isNaN) || right.some(Number.isNaN)) return null;
+    const fill = 8 - left.length - right.length;
+    if (fill < 1) return null;
+    return [...left, ...Array(fill).fill(0), ...right];
+  }
+  const groups = parse(s);
+  return groups.length === 8 && !groups.some(Number.isNaN) ? groups : null;
+}
+
+function ipv6InCidr(ip, cidr) {
+  const slash = cidr.indexOf('/');
+  let remaining = Number(cidr.slice(slash + 1));
+  const a = ipv6Groups(ip);
+  const b = ipv6Groups(cidr.slice(0, slash));
+  if (!a || !b) return false;
+  for (let i = 0; i < 8 && remaining > 0; i++) {
+    const take = Math.min(16, remaining);
+    const mask = (0xffff << (16 - take)) & 0xffff;
+    if ((a[i] & mask) !== (b[i] & mask)) return false;
+    remaining -= take;
+  }
+  return true;
+}
+
+function ipInCloudflareRanges(ip) {
+  const s = String(ip || '');
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) return CF_IPV4_RANGES.some((r) => ipv4InCidr(s, r));
+  if (s.includes(':')) return CF_IPV6_RANGES.some((r) => ipv6InCidr(s, r));
+  return false;
+}
+
+function nodeWantsH3(node) {
+  return String(node.alpn || '').split(',').map((x) => x.trim().toLowerCase()).includes('h3');
+}
+
+async function resolveDomainIps(hostname, depth = 0) {
+  const host = String(hostname || '').toLowerCase();
+  const query = async (type, typeNum) => {
+    const u = 'https://cloudflare-dns.com/dns-query?' + new URLSearchParams({ name: host, type });
+    const r = await fetch(u, { headers: { accept: 'application/dns-json' }, signal: AbortSignal.timeout(3000) });
+    if (!r.ok) return [];
+    const j = await r.json();
+    return (Array.isArray(j.Answer) ? j.Answer : [])
+      .filter((a) => a && a.type === typeNum && typeof a.data === 'string')
+      .map((a) => a.data.replace(/\.$/, ''));
+  };
+  const [a, aaaa] = await Promise.all([query('A', 1), query('AAAA', 28)]);
+  const ips = [...a, ...aaaa];
+  if (!ips.length && depth < 2) {
+    const cnames = await query('CNAME', 5);
+    if (cnames.length) return resolveDomainIps(cnames[0], depth + 1);
+  }
+  return ips;
+}
+
+// Live alt-svc probe of a preferred domain: does its own stack
+// advertise HTTP/3? A Worker fetch cannot override SNI, so IP-literal
+// endpoints cannot be probed this way, and a domain NOT advertising h3
+// for itself does not prove the node's own hostname lacks it — the
+// verdict wording says so. Results cache in KV for an hour; the same
+// SSRF gates as source fetching apply before every hop.
+async function probeAltSvcH3(env, domain) {
+  const cacheKey = 'h3probe:' + (await sha256Hex(domain));
+  try {
+    const raw = await env.SUB_STORE.get(cacheKey);
+    if (raw) {
+      const cached = JSON.parse(raw);
+      if (cached && Date.now() - cached.at < 3600 * 1000) return cached.advertised;
+    }
+  } catch { /* the cache is an optimization, never a dependency */ }
+  let advertised = null;
+  try {
+    let current = assertSourceUrl('https://' + domain + '/');
+    for (let hop = 0; hop <= 3; hop++) {
+      await assertSourceHostResolvesPublic(new URL(current).hostname);
+      const resp = await fetch(current, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(3000),
+        headers: { 'user-agent': 'cloudflaresub (h3 alt-svc probe)' },
+      });
+      const altSvc = resp.headers.get('alt-svc') || '';
+      try { if (resp.body) await resp.body.cancel(); } catch { /* headers are all we need */ }
+      if (/(^|,)\s*h3(\s|=|-)/.test(altSvc)) { advertised = true; break; }
+      const location = resp.headers.get('location');
+      if (resp.status >= 300 && resp.status < 400 && location && hop < 3) {
+        current = assertSourceUrl(new URL(location, current).toString());
+        continue;
+      }
+      advertised = false;
+      break;
+    }
+  } catch {
+    advertised = null;
+  }
+  try {
+    await env.SUB_STORE.put(
+      cacheKey,
+      JSON.stringify({ at: Date.now(), advertised }),
+      { expirationTtl: 3600 },
+    );
+  } catch { /* a failed cache write must not fail generation */ }
+  return advertised;
+}
+
+async function checkH3Endpoints(env, baseNodes, endpoints) {
+  const h3Nodes = baseNodes.filter(nodeWantsH3);
+  if (!h3Nodes.length || !endpoints.length) return null;
+  const nodePort = h3Nodes[0].port || 443;
+  const domains = [...new Set(endpoints.map((ep) => ep.server).filter((sv) => isDomainName(sv)))];
+  // Probing is the expensive layer (a fetch per domain): cap it, the
+  // rest still get the DNS + range judgment.
+  const probeBudget = new Set(domains.slice(0, 10));
+  const domainInfo = new Map();
+  await Promise.all(domains.map(async (domain) => {
+    let ips = null;
+    try { ips = await resolveDomainIps(domain); } catch { ips = null; }
+    const advertised = probeBudget.has(domain) ? await probeAltSvcH3(env, domain) : undefined;
+    domainInfo.set(domain, { ips, advertised });
+  }));
+  return endpoints.map((ep) => {
+    const port = ep.port || nodePort;
+    const server = ep.server;
+    const reasons = [];
+    let level = 'ok';
+    const escalate = (l) => { if (l === 'bad' || (l === 'warn' && level === 'ok')) level = l; };
+    if (port !== 443) {
+      escalate('bad');
+      reasons.push('端口 ' + port + ' 非 443：QUIC 只在 UDP 443，备选端口的 h3 必死');
+    }
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(server)) {
+      if (ipInCloudflareRanges(server)) reasons.push('Cloudflare 边缘段内 IP');
+      else {
+        escalate('warn');
+        reasons.push('不在 Cloudflare 段内：套 CF 的节点无法按 SNI 路由（非 CF 的 h3 源站需自测）');
+      }
+      reasons.push('IP 字面量无法实探 alt-svc');
+    } else if (server.includes(':')) {
+      if (ipInCloudflareRanges(server)) reasons.push('Cloudflare 边缘段内 IPv6');
+      else {
+        escalate('warn');
+        reasons.push('不在 Cloudflare 段内：套 CF 的节点无法按 SNI 路由（非 CF 的 h3 源站需自测）');
+      }
+      escalate('warn');
+      reasons.push('IPv6 地址，需客户端有 IPv6 出口；IP 字面量无法实探 alt-svc');
+    } else if (isDomainName(server)) {
+      const info = domainInfo.get(server) || { ips: null, advertised: undefined };
+      if (!info.ips || !info.ips.length) {
+        escalate('warn');
+        reasons.push('域名未解析到地址，无法确认落点');
+      } else {
+        const cfCount = info.ips.filter(ipInCloudflareRanges).length;
+        if (cfCount === info.ips.length) {
+          reasons.push('解析 ' + info.ips.length + ' 个地址均在 Cloudflare 段');
+        } else if (cfCount > 0) {
+          escalate('warn');
+          reasons.push('解析结果部分不在 Cloudflare 段（' + cfCount + '/' + info.ips.length + '），轮换到段外地址时 h3 会死');
+        } else {
+          escalate('warn');
+          reasons.push('解析地址均不在 Cloudflare 段：套 CF 的节点无法按 SNI 路由（非 CF 的 h3 源站需自测）');
+        }
+      }
+      if (info.advertised === true) reasons.push('alt-svc 实探：该域名广告 h3');
+      else if (info.advertised === false) {
+        escalate('warn');
+        reasons.push('alt-svc 实探：未见 h3 广告（该域名自身可能未开 HTTP/3，不代表节点域名不开）');
+      } else if (info.advertised === null) {
+        escalate('warn');
+        reasons.push('alt-svc 实探失败，无法确认该域名是否开 HTTP/3');
+      } else {
+        reasons.push('域名较多，未逐个实探 alt-svc');
+      }
+    } else {
+      escalate('warn');
+      reasons.push('地址形态无法判断');
+    }
+    return { server, port, level, reasons };
+  });
+}
+
+function h3SummaryLine(checks) {
+  const n = (l) => checks.filter((c) => c.level === l).length;
+  return 'h3 可行性判断：' + n('ok') + ' 个理论可行、' + n('warn') + ' 个存疑、' + n('bad')
+    + ' 个基本不行。服务端只能验地址本身（端口 / 是否 Cloudflare 边缘 / alt-svc），'
+    + '本地宽带 UDP 路径无法预检，以真机测速为准；逐个原因见预览表地址旁的标记。';
+}
+
 function buildNodes(baseNodes, preferredEndpoints, options = {}) {
   const output = [];
   const prefix = (options.namePrefix || '').trim();
@@ -1043,18 +1302,21 @@ function buildNodes(baseNodes, preferredEndpoints, options = {}) {
         name: nameParts.join(' | ').replace(/[\r\n]+/g, ' '),
         server: ep.server,
         port: ep.port || node.port,
-        // With keepOriginalHost off, host/sni used to be BLANKED.
-        // The rule instead: a host/sni that is
-        // empty or merely repeats the origin server follows the
-        // preferred endpoint instead; a DISTINCT one (a CDN front
-        // domain) survives — it was never the origin's identity, and
-        // blanking it stranded exactly the nodes that needed it.
-        host: options.keepOriginalHost
-          ? node.host
-          : (!node.host || node.host === node.server ? ep.server : node.host),
-        sni: options.keepOriginalHost
-          ? node.sni
-          : (!node.sni || node.sni === node.server ? ep.server : node.sni),
+        // Host/sni are the node's routing identity at a CDN edge.
+        // A DISTINCT value (a front domain different from the server)
+        // always survives the swap. An empty value, or one that merely
+        // repeats the origin server, used to follow the preferred
+        // endpoint (or stay empty) — which stranded exactly the nodes
+        // that needed it: xhttp links from 3x-ui carry no sni/host at
+        // all (clients auto-fill from the server domain), so after the
+        // swap the edge saw SNI/Host = a bare preferred IP and could
+        // not route to the tunnel. When the origin server is a domain,
+        // pin host/sni to it instead, for every transport: the TLS
+        // certificate is issued to that domain, and the edge routes
+        // by it. Only an IP-literal origin has nothing to pin to, and
+        // there the keepOriginalHost choice still decides.
+        host: swapIdentity(node, ep, options, node.host),
+        sni: swapIdentity(node, ep, options, node.sni),
       });
     }
   }
@@ -1913,6 +2175,9 @@ async function handleGenerateBody(request, env, url) {
   }
 
   const nodes = buildNodes(baseNodes, preferredEndpoints, options);
+  // h3 feasibility is judged at generation time (the preview is where
+  // the owner picks endpoints); /sub pulls do not recompute it.
+  const h3Checks = await checkH3Endpoints(env, baseNodes, preferredEndpoints);
   // Remember where the nodes came from BEFORE expansion overwrites the
   // server with a preferred endpoint: this is how the owner tells which
   // VPS an entry belongs to.
@@ -2191,6 +2456,7 @@ async function handleGenerateBody(request, env, url) {
       host: node.host || '',
       sni: node.sni || '',
     })),
+    h3Checks,
     dynamic: dynamic
       ? {
           sourceUrl: dynamic.sourceUrl,
@@ -2207,6 +2473,7 @@ async function handleGenerateBody(request, env, url) {
         }
       : null,
     warnings: [
+      ...(h3Checks ? [h3SummaryLine(h3Checks)] : []),
       ...(overwriteMissing && !deduplicated
         ? ['原条目已不存在（可能已被删除），本次已新建条目，新链接与原链接不同。']
         : []),

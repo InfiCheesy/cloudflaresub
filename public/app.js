@@ -647,13 +647,30 @@ form.addEventListener('submit', async (event) => {
     byId('statEndpoints').textContent = data.counts.preferredEndpoints;
     byId('statOutputNodes').textContent = data.counts.outputNodes;
 
+    // h3 feasibility badges (only present when a node asked for h3):
+    // keyed by server:port, falling back to any verdict for the server.
+    const h3ByKey = new Map();
+    const h3ByServer = new Map();
+    if (Array.isArray(data.h3Checks)) {
+      for (const c of data.h3Checks) {
+        h3ByKey.set(c.server + ':' + c.port, c);
+        if (!h3ByServer.has(c.server)) h3ByServer.set(c.server, c);
+      }
+    }
+    const h3Badge = (item) => {
+      const c = h3ByKey.get(item.server + ':' + item.port) || h3ByServer.get(item.server);
+      if (!c) return '';
+      const label = c.level === 'ok' ? 'h3 可行' : c.level === 'warn' ? 'h3 存疑' : 'h3 基本不行';
+      const title = (c.reasons || []).join('；');
+      return ' <span class="h3-badge h3-' + c.level + '" title="' + escapeHtml(title) + '">' + label + '</span>';
+    };
     previewBody.innerHTML = data.preview
       .map(
         (item) => `
           <tr>
             <td>${escapeHtml(item.name)}</td>
             <td>${escapeHtml(item.type)}</td>
-            <td>${escapeHtml(item.server)}</td>
+            <td>${escapeHtml(item.server)}${h3Badge(item)}</td>
             <td>${escapeHtml(String(item.port))}</td>
             <td>${escapeHtml(item.host || '-')}</td>
             <td>${escapeHtml(item.sni || '-')}</td>

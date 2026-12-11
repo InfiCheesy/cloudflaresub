@@ -1938,17 +1938,19 @@ console.log('worker tests passed');
     assert.ok(surge.body.includes('skip-cert-verify=true'), 'surge vmess honors allowInsecure');
   }
 
-  // Empty WS Host is omitted (Clash headers block + Surge ws-headers).
+  // A WS node whose link carries no Host gets it pinned to the origin
+  // domain on swap (the edge routes by Host); an explicitly EMPTY Host
+  // header is still never emitted.
   {
     const ws = 'vless://f541611e-0aeb-4900-aa47-6e95d4916a49@ws.example.com:443?security=tls&type=ws&path=%2Fws#ExtWs';
     const g = await generate({ nodeLinks: ws, preferredIps: '198.51.100.49', keepOriginalHost: true });
     const clash = await getSub(g.shortId, 'clash');
     assert.ok(!clash.body.includes('Host: ""'), 'clash: no empty Host header');
-    assert.ok(!clash.body.includes('headers:'), 'clash: no headers block without a host');
+    assert.ok(clash.body.includes('Host: "ws.example.com"'), 'clash: host pinned to origin domain');
     const tro = 'trojan://pw@ws2.example.com:443?security=tls&type=ws&path=%2Fws#ExtWsT';
     const g2 = await generate({ nodeLinks: tro, preferredIps: '198.51.100.50', keepOriginalHost: true });
     const surge = await getSub(g2.shortId, 'surge');
-    assert.ok(!surge.body.includes('ws-headers=Host:'), 'surge: no bare ws-headers');
+    assert.ok(surge.body.includes('ws-headers=Host:ws2.example.com'), 'surge: ws-headers carries the pinned host');
   }
 
   // Vision flow requires tcp transport.
@@ -1960,11 +1962,14 @@ console.log('worker tests passed');
     assert.ok((await getSub(gTcp.shortId, 'clash')).body.includes('flow: "xtls-rprx-vision"'), 'vision flow kept on tcp');
   }
 
-  // keepOriginalHost=false: SNI follows the endpoint; a distinct SNI survives.
+  // An SNI that merely repeats the origin domain is PINNED to it on
+  // swap (even with keepOriginalHost=false): the edge routes by SNI,
+  // so following the preferred endpoint would strand CDN nodes.
+  // A distinct SNI survives as before.
   {
     const mk = (sni) => `vless://f541611e-0aeb-4900-aa47-6e95d4916a49@origin.example.com:443?security=tls&type=tcp&sni=${sni}#ExtSni`;
     const g1 = await generate({ nodeLinks: mk('origin.example.com'), preferredIps: 'cf.example.com', keepOriginalHost: false });
-    assert.ok((await getSub(g1.shortId, 'clash')).body.includes('servername: "cf.example.com"'), 'sni falls back to the endpoint host');
+    assert.ok((await getSub(g1.shortId, 'clash')).body.includes('servername: "origin.example.com"'), 'sni pinned to the origin domain');
     const g2 = await generate({ nodeLinks: mk('cdn.example.com'), preferredIps: 'cf2.example.com', keepOriginalHost: false });
     assert.ok((await getSub(g2.shortId, 'clash')).body.includes('servername: "cdn.example.com"'), 'distinct sni survives');
   }
@@ -2076,7 +2081,7 @@ console.log('worker tests passed');
     assert.equal((await tryToken('wrong-again')).status, 403, 'the successful login cleared the counter');
   }
 
-  console.log('external audit fixes suite: token floor/lockout, fail-closed, stored link tokens, headers, static refresh, literal dedupe, target 400, vmess fidelity, ws host, flow gate, sni fallback, source parsing + DNS, list paging, byte cap, entry-cache invalidation, github token: passed');
+  console.log('external audit fixes suite: token floor/lockout, fail-closed, stored link tokens, headers, static refresh, literal dedupe, target 400, vmess fidelity, ws host, flow gate, sni pinning, source parsing + DNS, list paging, byte cap, entry-cache invalidation, github token: passed');
 }
 
 // --- Audit round 17 suite: CSV header gate, CNAME following, body
@@ -2535,4 +2540,85 @@ console.log('worker tests passed');
     assert.ok(apiCalls > 0, 'the API fallback was attempted after the web route failed');
   } finally { globalThis.fetch = realFetch; }
   console.log('version web-redirect suite: web-first discovery, API fallback, date-tag ignored: passed');
+}
+
+// ---- Host/SNI pinning on swap + h3 endpoint feasibility ----
+{
+  const uuid = 'f541611e-0aeb-4900-aa47-6e95d4916a49';
+  // xhttp link with NO sni/host (the 3x-ui shape): both pin to the
+  // origin domain, whichever way keepOriginalHost is set.
+  const xhttp = `vless://${uuid}@tunnel.example.com:443?encryption=none&security=tls&type=xhttp&path=%2Fxhttp&mode=packet-up&alpn=h2#XH`;
+  for (const keep of [true, false]) {
+    const g = await generate({ nodeLinks: xhttp, preferredIps: '104.16.9.9', keepOriginalHost: keep });
+    assert.equal(g.preview[0].host, 'tunnel.example.com', `xhttp host pinned (keep=${keep})`);
+    assert.equal(g.preview[0].sni, 'tunnel.example.com', `xhttp sni pinned (keep=${keep})`);
+    assert.ok(g.plainText.includes('host=tunnel.example.com'), 'pinned host written back into the link');
+    assert.ok(g.plainText.includes('sni=tunnel.example.com'), 'pinned sni written back into the link');
+    assert.equal(g.h3Checks, null, 'no h3 judgment when the node asks for h2');
+  }
+  // All transports: a ws link without host pins the same way.
+  const ws = `vless://${uuid}@ws.example.com:443?encryption=none&security=tls&type=ws&path=%2Fws#WS`;
+  const gws = await generate({ nodeLinks: ws, preferredIps: '104.16.9.10', keepOriginalHost: false });
+  assert.equal(gws.preview[0].host, 'ws.example.com', 'ws host pinned');
+  assert.equal(gws.preview[0].sni, 'ws.example.com', 'ws sni pinned');
+  // VMess too.
+  const vmessObj = { v: '2', ps: 'VM', add: 'vm.example.com', port: '443', id: uuid, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: '', path: '/ws', tls: 'tls', sni: '' };
+  const vmess = 'vmess://' + Buffer.from(JSON.stringify(vmessObj), 'utf8').toString('base64');
+  const gvm = await generate({ nodeLinks: vmess, preferredIps: '104.16.9.11', keepOriginalHost: true });
+  assert.equal(gvm.preview[0].host, 'vm.example.com', 'vmess host pinned');
+  assert.equal(gvm.preview[0].sni, 'vm.example.com', 'vmess sni pinned');
+  // IP-literal origin: nothing to pin to; the checkbox still decides.
+  const ipNode = `vless://${uuid}@192.0.2.55:443?encryption=none&security=tls&type=tcp#IP`;
+  const gKeep = await generate({ nodeLinks: ipNode, preferredIps: '104.16.9.12', keepOriginalHost: true });
+  assert.equal(gKeep.preview[0].sni, '', 'IP origin + keep: sni stays empty');
+  const gFollow = await generate({ nodeLinks: ipNode, preferredIps: '104.16.9.13', keepOriginalHost: false });
+  assert.equal(gFollow.preview[0].sni, '104.16.9.13', 'IP origin + no-keep: sni follows endpoint');
+
+  // h3 feasibility: stub DoH + alt-svc probes.
+  const realFetch = globalThis.fetch;
+  const probeCounts = new Map();
+  const dohAnswers = {
+    'good.example.com': [{ type: 1, data: '104.16.5.5' }],
+    'plain.example.com': [{ type: 1, data: '104.16.5.6' }],
+    'mixed.example.com': [{ type: 1, data: '104.16.5.7' }, { type: 1, data: '8.8.4.4' }],
+  };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.startsWith('https://cloudflare-dns.com/dns-query')) {
+      const q = new URL(u).searchParams;
+      const all = dohAnswers[q.get('name')] || [];
+      const typeNum = { A: 1, AAAA: 28, CNAME: 5 }[q.get('type')];
+      return new Response(JSON.stringify({ Answer: all.filter((a) => a.type === typeNum) }),
+        { status: 200, headers: { 'content-type': 'application/dns-json' } });
+    }
+    probeCounts.set(u, (probeCounts.get(u) || 0) + 1);
+    if (u === 'https://good.example.com/' || u === 'https://mixed.example.com/') {
+      return new Response('ok', { status: 200, headers: { 'alt-svc': 'h3=":443"; ma=86400' } });
+    }
+    if (u === 'https://plain.example.com/') return new Response('ok', { status: 200 });
+    throw new Error('unexpected fetch ' + u);
+  };
+  try {
+    const h3Node = `vless://${uuid}@tunnel.example.com:443?encryption=none&security=tls&type=xhttp&path=%2Fxhttp&mode=packet-up&alpn=h3#XH3`;
+    const eps = ['104.16.1.1', '104.16.1.2:8443', '8.8.8.8', '2606:4700:4700::1111',
+      'good.example.com', 'plain.example.com', 'mixed.example.com'].join('\n');
+    const g = await generate({ nodeLinks: h3Node, preferredIps: eps, keepOriginalHost: true });
+    assert.ok(Array.isArray(g.h3Checks) && g.h3Checks.length === 7, 'one verdict per endpoint');
+    const byServer = new Map(g.h3Checks.map((c) => [c.server, c]));
+    assert.equal(byServer.get('104.16.1.1').level, 'ok', 'CF IPv4 on 443 is feasible');
+    assert.equal(byServer.get('104.16.1.2').level, 'bad', 'alternate port kills h3');
+    assert.ok(byServer.get('104.16.1.2').reasons.join('').includes('8443'), 'bad verdict names the port');
+    assert.equal(byServer.get('8.8.8.8').level, 'warn', 'non-CF IPv4 is doubtful');
+    assert.equal(byServer.get('2606:4700:4700::1111').level, 'warn', 'CF IPv6 still warns about v6 egress');
+    assert.equal(byServer.get('good.example.com').level, 'ok', 'CF-resolving domain advertising h3 is feasible');
+    assert.equal(byServer.get('plain.example.com').level, 'warn', 'no alt-svc h3 advertisement warns');
+    assert.equal(byServer.get('mixed.example.com').level, 'warn', 'partially non-CF resolution warns');
+    assert.ok(g.warnings.some((w) => w.includes('h3 可行性判断')), 'summary line in warnings');
+    assert.ok(g.warnings.some((w) => w.includes('UDP')), 'summary admits the local UDP path is unknowable');
+    // Probe results cache in KV: a second generate does not re-probe.
+    const before = probeCounts.get('https://good.example.com/') || 0;
+    await generate({ nodeLinks: h3Node, preferredIps: eps, keepOriginalHost: true });
+    assert.equal(probeCounts.get('https://good.example.com/') || 0, before, 'alt-svc probe served from KV cache');
+  } finally { globalThis.fetch = realFetch; }
+  console.log('host/sni pinning + h3 feasibility suite: passed');
 }

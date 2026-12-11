@@ -383,6 +383,34 @@ button.small {
   background: rgba(30, 41, 59, 0.68);
 }
 
+/* h3 feasibility badge in the preview table (server-side theory:
+   port / Cloudflare range / alt-svc probe; reasons in the title). */
+.h3-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+  vertical-align: 1px;
+}
+
+.h3-badge.h3-ok {
+  color: var(--accent-2);
+  background: rgba(127, 201, 143, 0.14);
+}
+
+.h3-badge.h3-warn {
+  color: var(--warning);
+  background: rgba(224, 168, 62, 0.14);
+}
+
+.h3-badge.h3-bad {
+  color: var(--danger);
+  background: rgba(229, 115, 115, 0.14);
+}
+
 @media (max-width: 920px) {
   .hero,
   .two-col {

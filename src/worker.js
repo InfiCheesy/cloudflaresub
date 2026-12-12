@@ -1023,9 +1023,24 @@ function sanitizeNameFormat(value) {
 function effectiveNameFormat(options) {
   return sanitizeNameFormat(options && options.nameFormat) || LEGACY_NAME_FORMAT;
 }
-function endpointNamePart(ep) {
+// Cloudflare's proxied HTTPS ports. A preferred entry carrying one of
+// these ports is just naming a dial port (public lists bake :443 into
+// every line); the edge maps dial port to origin port 1:1, so letting
+// it override would reroute the node to a different origin inbound
+// (an 8443 xhttp node dialed on 443 lands on the 443 ws inbound).
+// The node's own port therefore wins. An entry port OUTSIDE this set
+// (9443, 50001, ...) is a relay entry whose port is its identity and
+// is kept verbatim.
+const CF_HTTPS_PORTS = new Set([443, 2053, 2083, 2087, 2096, 8443]);
+function swapPort(node, ep) {
+  if (!ep.port || CF_HTTPS_PORTS.has(ep.port)) return node.port;
+  return ep.port;
+}
+function endpointNamePart(node, ep) {
   const host = formatHostForUrl(ep.server);
-  return ep.port ? `${host}:${ep.port}` : host;
+  // Show the port the node will actually dial, not the entered one:
+  // a normalized entry must not advertise a port it no longer uses.
+  return ep.port ? `${host}:${swapPort(node, ep)}` : host;
 }
 
 function swapIdentity(node, ep, options, value) {
@@ -1198,7 +1213,6 @@ async function probeAltSvcH3(env, domain) {
 async function checkH3Endpoints(env, baseNodes, endpoints) {
   const h3Nodes = baseNodes.filter(nodeWantsH3);
   if (!h3Nodes.length || !endpoints.length) return null;
-  const nodePort = h3Nodes[0].port || 443;
   const domains = [...new Set(endpoints.map((ep) => ep.server).filter((sv) => isDomainName(sv)))];
   // Probing is the expensive layer (a fetch per domain): cap it, the
   // rest still get the DNS + range judgment.
@@ -1211,10 +1225,11 @@ async function checkH3Endpoints(env, baseNodes, endpoints) {
     domainInfo.set(domain, { ips, advertised });
   }));
   return endpoints.map((ep) => {
-    const port = ep.port || nodePort;
+    const port = swapPort(h3Nodes[0], ep);
     const server = ep.server;
     const reasons = [];
     let level = 'ok';
+    if (ep.port && ep.port !== port) reasons.push(`条目端口 ${ep.port} 已归一为节点端口 ${port}`);
     const escalate = (l) => { if (l === 'bad' || (l === 'warn' && level === 'ok')) level = l; };
     if (port !== 443) {
       escalate('bad');
@@ -1288,7 +1303,7 @@ function buildNodes(baseNodes, preferredEndpoints, options = {}) {
       for (const part of effectiveNameFormat(options)) {
         if (part === 'name' && node.name) nameParts.push(node.name);
         else if (part === 'prefix' && prefix) nameParts.push(prefix);
-        else if (part === 'endpoint') nameParts.push(endpointNamePart(ep));
+        else if (part === 'endpoint') nameParts.push(endpointNamePart(node, ep));
         else if (part === 'remark') nameParts.push(ep.remark || String(counter));
       }
       // A format of only empty components (e.g. ['name'] on an
@@ -1301,7 +1316,7 @@ function buildNodes(baseNodes, preferredEndpoints, options = {}) {
         // inject whole config lines into the exported profile.
         name: nameParts.join(' | ').replace(/[\r\n]+/g, ' '),
         server: ep.server,
-        port: ep.port || node.port,
+        port: swapPort(node, ep),
         // Host/sni are the node's routing identity at a CDN edge.
         // A DISTINCT value (a front domain different from the server)
         // always survives the swap. An empty value, or one that merely

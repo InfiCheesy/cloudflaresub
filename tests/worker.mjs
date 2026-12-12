@@ -66,7 +66,7 @@ const j2 = await generate({ nodeLinks: node, preferredIps: '2606:4700:4700::1111
 const links = j2.plainText.split('\n');
 assert.equal(links.length, 3);
 assert.ok(links[0].includes('@[2606:4700:4700::1111]:443?'), links[0]); // bare v6 kept whole, default port, bracketed in URL
-assert.ok(links[1].includes('@[2606:4700:4700::1001]:8443?'), links[1]); // bracketed v6 + explicit port
+assert.ok(links[1].includes('@[2606:4700:4700::1001]:443?'), links[1]); // entry port 8443 is a CF dial port: normalized to the node port
 assert.ok(links[2].includes('@[2001:db8::1]:443?'), links[2]);          // "2001:db8::1" must not lose "::1" as a port
 const clash = await getSub(j2.shortId, 'clash');
 assert.ok(clash.body.includes('server: "2606:4700:4700::1111"'), clash.body.split('\n').slice(8,14).join('\n'));
@@ -305,6 +305,12 @@ console.log('worker tests passed');
   //    very same entry; the dedup hit then backfills exact inputs.
   const key = `sub:${gen.shortId}`;
   const rec = JSON.parse(store.get(key).value);
+  // A real legacy snapshot was built before port normalization: the
+  // :2053 entry port was baked into the expanded nodes. Simulate that
+  // (endpoint position 0 across both sources), since a fresh snapshot
+  // now keeps each source's own port and reconstructs portless.
+  rec.nodes[0].port = 2053;
+  rec.nodes[2].port = 2053;
   delete rec.inputs;
   store.get(key).value = JSON.stringify(rec);
   const e2 = await getEntry(gen.shortId);
@@ -330,7 +336,9 @@ console.log('worker tests passed');
   store.get(keyC).value = JSON.stringify(recC);
   const eC = await getEntry(genC.shortId);
   assert.equal(eC.backfill.exact, false);
-  assert.equal(eC.backfill.preferredIps, '192.0.2.10:8443\n192.0.2.11', 'counter suffixes are not mistaken for remarks');
+  // The :8443 entry port normalized to the node port at build time, so
+  // reconstruction is portless; counter suffixes are not remarks.
+  assert.equal(eC.backfill.preferredIps, '192.0.2.10\n192.0.2.11', 'counter suffixes are not mistaken for remarks');
   const regenC = await generate({
     nodeLinks: eC.backfill.nodeLinks,
     preferredIps: eC.backfill.preferredIps,
@@ -551,7 +559,11 @@ console.log('worker tests passed');
     const dyn = await generate({ nodeLinks: node, ipMode: 'api', sourceUrl: 'https://ips.example.com/list.txt', sourceLimit: 2 });
     assert.ok(dyn.dynamic && dyn.dynamic.sourceTotal === 3, 'dynamic metadata returned');
     assert.equal(dyn.counts.outputNodes, 2, 'limit applied at generation');
-    assert.ok(dyn.plainText.includes('@104.16.1.2:443') && dyn.plainText.includes('@104.16.1.3:8443'), 'snapshot endpoints in order');
+    // Source entry ports are CF dial ports: both normalize to the
+    // node port 443, order preserved.
+    assert.ok(dyn.plainText.indexOf('@104.16.1.2:443') >= 0
+      && dyn.plainText.indexOf('@104.16.1.3:443') > dyn.plainText.indexOf('@104.16.1.2:443'),
+      'snapshot endpoints in order, dial ports normalized');
     const dynSub1 = await getSub(dyn.shortId, 'plain');
     assert.equal(dynSub1.body, dyn.plainText, 'sub initially serves the snapshot');
 
@@ -2327,13 +2339,13 @@ console.log('worker tests passed');
   {
     const g = await generate({ nodeLinks: NODE, preferredIps: '104.16.1.1#香港\n104.16.1.2:8443', namePrefix: '自用', nameFormat: ['endpoint', 'name'] });
     const sub = await getSub(g.shortId, 'plain');
-    assert.deepEqual(names(sub.body), ['104.16.1.1 | NF 01', '104.16.1.2:8443 | NF 01'], 'nameFormat orders endpoint before name');
+    assert.deepEqual(names(sub.body), ['104.16.1.1 | NF 01', '104.16.1.2:443 | NF 01'], 'endpoint name shows the effective (normalized) port');
   }
   // Endpoint only; IPv6 is bracketed and carries its port.
   {
     const g = await generate({ nodeLinks: NODE, preferredIps: '[2001:db8::1]:8443', nameFormat: ['endpoint'] });
     const sub = await getSub(g.shortId, 'plain');
-    assert.deepEqual(names(sub.body), ['[2001:db8::1]:8443'], 'endpoint-only name brackets IPv6');
+    assert.deepEqual(names(sub.body), ['[2001:db8::1]:443'], 'endpoint-only name brackets IPv6 and shows the effective port');
   }
   // Remark slot falls back to the global counter; junk keys sanitize away.
   {
@@ -2606,8 +2618,8 @@ console.log('worker tests passed');
     assert.ok(Array.isArray(g.h3Checks) && g.h3Checks.length === 7, 'one verdict per endpoint');
     const byServer = new Map(g.h3Checks.map((c) => [c.server, c]));
     assert.equal(byServer.get('104.16.1.1').level, 'ok', 'CF IPv4 on 443 is feasible');
-    assert.equal(byServer.get('104.16.1.2').level, 'bad', 'alternate port kills h3');
-    assert.ok(byServer.get('104.16.1.2').reasons.join('').includes('8443'), 'bad verdict names the port');
+    assert.equal(byServer.get('104.16.1.2').level, 'ok', 'CF dial port 8443 normalizes to the node port 443');
+    assert.ok(byServer.get('104.16.1.2').reasons.join('').includes('归一'), 'normalization is named in the reasons');
     assert.equal(byServer.get('8.8.8.8').level, 'warn', 'non-CF IPv4 is doubtful');
     assert.equal(byServer.get('2606:4700:4700::1111').level, 'warn', 'CF IPv6 still warns about v6 egress');
     assert.equal(byServer.get('good.example.com').level, 'ok', 'CF-resolving domain advertising h3 is feasible');
@@ -2620,5 +2632,21 @@ console.log('worker tests passed');
     await generate({ nodeLinks: h3Node, preferredIps: eps, keepOriginalHost: true });
     assert.equal(probeCounts.get('https://good.example.com/') || 0, before, 'alt-svc probe served from KV cache');
   } finally { globalThis.fetch = realFetch; }
+  // Port routing: CF dial ports normalize to the node port (lists bake
+  // :443 into every line; the edge maps dial port to origin port 1:1,
+  // so honoring it would reroute an 8443 xhttp node to the ws inbound).
+  // A non-CF entry port is a relay identity and survives verbatim.
+  {
+    const x8443 = `vless://${uuid}@tunnel.example.com:8443?encryption=none&security=tls&type=xhttp&path=%2Fxhttp&mode=stream-up&alpn=h2#XH8443`;
+    const g = await generate({ nodeLinks: x8443, preferredIps: '104.16.2.1\n104.16.2.2:443\n104.16.2.3:2053\n104.16.2.4:9443', keepOriginalHost: true });
+    assert.deepEqual(g.preview.map((r) => r.port), [8443, 8443, 8443, 9443],
+      'bare/CF-port entries take the node port; relay port kept');
+    // An h3 node on 8443 stays bad on every CF entry: normalization
+    // keeps it on 8443, where QUIC does not exist.
+    const h3x = x8443.replace('alpn=h2', 'alpn=h3');
+    const g2 = await generate({ nodeLinks: h3x, preferredIps: '104.16.2.1\n104.16.2.2:443', keepOriginalHost: true });
+    assert.ok(g2.h3Checks.every((c) => c.level === 'bad' && c.port === 8443),
+      'h3 on an 8443 node is bad even for :443 entries');
+  }
   console.log('host/sni pinning + h3 feasibility suite: passed');
 }

@@ -2,6 +2,7 @@ name = "cloudflaresub"
 main = "src/worker.js"
 compatibility_date = "2026-03-06"
 workers_dev = true
+keep_vars = true
 
 [assets]
 directory = "./public"

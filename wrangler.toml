@@ -3,6 +3,11 @@ main = "src/worker.js"
 compatibility_date = "2026-03-06"
 workers_dev = true
 keep_vars = true
+preview_urls = false
+
+[[kv_namespaces]]
+binding = "SUB_STORE"
+id = "79694bc6f8dc4e6b9bc810b512d87143"
 
 [assets]
 directory = "./public"

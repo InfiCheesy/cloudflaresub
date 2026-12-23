@@ -350,6 +350,189 @@ function parseExtraJson(extra) {
   }
 }
 
+
+function appendXhttpFields(lines, source, indent, nodePaddingBytes = '') {
+  if (!source || typeof source !== 'object') return;
+  const fieldMap = [
+    ['maxReceiveBufferPerStream', 'max-receive-buffer-per-stream'],
+    ['mode', 'mode'],
+    ['noGRPCHeader', 'no-grpc-header'],
+    ['xPaddingBytes', 'x-padding-bytes'],
+    ['xPaddingObfsMode', 'x-padding-obfs-mode'],
+    ['xPaddingKey', 'x-padding-key'],
+    ['xPaddingHeader', 'x-padding-header'],
+    ['xPaddingPlacement', 'x-padding-placement'],
+    ['xPaddingMethod', 'x-padding-method'],
+    ['uplinkHTTPMethod', 'uplink-http-method'],
+    ['sessionPlacement', 'session-placement'],
+    ['sessionKey', 'session-key'],
+    ['sessionTable', 'session-table'],
+    ['sessionLength', 'session-length'],
+    ['seqPlacement', 'seq-placement'],
+    ['seqKey', 'seq-key'],
+    ['uplinkDataPlacement', 'uplink-data-placement'],
+    ['uplinkDataKey', 'uplink-data-key'],
+    ['uplinkChunkSize', 'uplink-chunk-size'],
+    ['scMaxEachPostBytes', 'sc-max-each-post-bytes'],
+    ['scMinPostsIntervalMs', 'sc-min-posts-interval-ms'],
+  ];
+  const aliases = { xPaddingBytes: ['x-padding-bytes', 'paddingBytes', 'padding_bytes'] };
+  for (const [sourceKey, yamlKey] of fieldMap) {
+    let value = source[sourceKey];
+    if ((value === undefined || value === null || value === '') && aliases[sourceKey]) {
+      for (const alias of aliases[sourceKey]) {
+        if (source[alias] !== undefined && source[alias] !== null && source[alias] !== '') {
+          value = source[alias];
+          break;
+        }
+      }
+    }
+    if ((value === undefined || value === null || value === '') && sourceKey === 'xPaddingBytes') value = nodePaddingBytes;
+    if (value === undefined || value === null || value === '') continue;
+    const scalar = typeof value === 'number' || typeof value === 'boolean'
+      ? String(value)
+      : `"${escapeYaml(String(value))}"`;
+    lines.push(`${indent}${yamlKey}: ${scalar}`);
+  }
+  if (source.headers && typeof source.headers === 'object' && !Array.isArray(source.headers)) {
+    const entries = Object.entries(source.headers);
+    if (entries.length) {
+      lines.push(`${indent}headers:`);
+      for (const [key, value] of entries) {
+        lines.push(`${indent}  "${escapeYaml(key)}": "${escapeYaml(String(value))}"`);
+      }
+    }
+  }
+  const reuse = source.xmux || source.reuseSettings || source['reuse-settings'];
+  if (reuse && typeof reuse === 'object' && !Array.isArray(reuse)) {
+    const entries = Object.entries(reuse);
+    if (entries.length) {
+      lines.push(`${indent}reuse-settings:`);
+      for (const [key, value] of entries) {
+        const yamlKey = key.includes('-') ? key : camelToKebab(key);
+        const scalar = typeof value === 'number' || typeof value === 'boolean'
+          ? String(value)
+          : `"${escapeYaml(String(value))}"`;
+        lines.push(`${indent}  ${yamlKey}: ${scalar}`);
+      }
+    }
+  }
+}
+
+function appendXhttpDownloadSettings(lines, downloadSettings, indent) {
+  if (!downloadSettings || typeof downloadSettings !== 'object') return;
+  const transport = downloadSettings.xhttpSettings && typeof downloadSettings.xhttpSettings === 'object'
+    ? downloadSettings.xhttpSettings
+    : downloadSettings;
+  const nestedExtra = parseExtraJson(transport.extra) || {};
+  const merged = { ...downloadSettings, ...transport, ...nestedExtra };
+  lines.push(`${indent}download-settings:`);
+  const childIndent = `${indent}  `;
+  if (merged.address || merged.server) lines.push(`${childIndent}server: "${escapeYaml(String(merged.address || merged.server))}"`);
+  if (merged.port !== undefined && merged.port !== null && merged.port !== '') lines.push(`${childIndent}port: ${Number(merged.port)}`);
+  const tlsSettings = merged.tlsSettings || {};
+  if (merged.security) lines.push(`${childIndent}tls: ${merged.security === 'tls' || merged.security === 'reality'}`);
+  else if (merged.tls !== undefined) lines.push(`${childIndent}tls: ${Boolean(merged.tls)}`);
+  const servername = tlsSettings.serverName || merged.realitySettings?.serverName || merged.servername || merged.sni;
+  if (servername) lines.push(`${childIndent}servername: "${escapeYaml(String(servername))}"`);
+  const alpn = tlsSettings.alpn || merged.alpn;
+  if (Array.isArray(alpn) && alpn.length) {
+    lines.push(`${childIndent}alpn: [${alpn.map((item) => `"${escapeYaml(String(item))}"`).join(', ')}]`);
+  }
+  if (tlsSettings.fingerprint) lines.push(`${childIndent}fingerprint: "${escapeYaml(String(tlsSettings.fingerprint))}"`);
+  if (merged.clientFingerprint) lines.push(`${childIndent}client-fingerprint: "${escapeYaml(String(merged.clientFingerprint))}"`);
+  if (tlsSettings.allowInsecure !== undefined || merged.allowInsecure !== undefined) {
+    lines.push(`${childIndent}skip-cert-verify: ${Boolean(tlsSettings.allowInsecure ?? merged.allowInsecure)}`);
+  }
+  const reality = merged.realitySettings || {};
+  if (reality.publicKey || reality.shortId) {
+    lines.push(`${childIndent}reality-opts:`);
+    if (reality.publicKey) lines.push(`${childIndent}  public-key: "${escapeYaml(String(reality.publicKey))}"`);
+    if (reality.shortId) lines.push(`${childIndent}  short-id: "${escapeYaml(String(reality.shortId))}"`);
+  }
+  const host = merged.host || merged.xhttpSettings?.host;
+  if (host) lines.push(`${childIndent}host: "${escapeYaml(String(host))}"`);
+  if (merged.path) lines.push(`${childIndent}path: "${escapeYaml(String(merged.path))}"`);
+  const proxyFields = [
+    ['nameCertVerify', 'name-cert-verify'],
+    ['fingerprint', 'fingerprint'],
+    ['certificate', 'certificate'],
+    ['privateKey', 'private-key'],
+    ['clientFingerprint', 'client-fingerprint'],
+  ];
+  for (const [sourceKey, yamlKey] of proxyFields) {
+    const value = merged[sourceKey];
+    if (value !== undefined && value !== null && value !== '') {
+      lines.push(`${childIndent}${yamlKey}: "${escapeYaml(String(value))}"`);
+    }
+  }
+  const nestedOptions = [
+    ['echOpts', 'ech-opts', ['enable', 'config', 'queryServerName']],
+    ['shadowTlsOpts', 'shadow-tls-opts', ['version', 'password', 'host']],
+    ['restlsOpts', 'restls-opts', ['password', 'host']],
+    ['jlsOpts', 'jls-opts', ['password', 'host']],
+    ['realityOpts', 'reality-opts', ['publicKey', 'shortId']],
+  ];
+  for (const [sourceKey, yamlKey, allowedKeys] of nestedOptions) {
+    const option = merged[sourceKey];
+    if (!option || typeof option !== 'object' || Array.isArray(option)) continue;
+    const entries = allowedKeys
+      .filter((key) => option[key] !== undefined && option[key] !== null && option[key] !== '')
+      .map((key) => [key, option[key]]);
+    if (!entries.length) continue;
+    lines.push(`${childIndent}${yamlKey}:`);
+    for (const [key, value] of entries) {
+      const outputKey = camelToKebab(key);
+      const scalar = typeof value === 'boolean' || typeof value === 'number'
+        ? String(value)
+        : `"${escapeYaml(String(value))}"`;
+      lines.push(`${childIndent}  ${outputKey}: ${scalar}`);
+    }
+  }
+  const paddingFields = [
+    ['xPaddingBytes', 'x-padding-bytes'],
+    ['xPaddingObfsMode', 'x-padding-obfs-mode'],
+    ['xPaddingKey', 'x-padding-key'],
+    ['xPaddingHeader', 'x-padding-header'],
+    ['xPaddingPlacement', 'x-padding-placement'],
+    ['xPaddingMethod', 'x-padding-method'],
+  ];
+  for (const [sourceKey, yamlKey] of paddingFields) {
+    const aliases = sourceKey === 'xPaddingBytes' ? ['x-padding-bytes', 'paddingBytes', 'padding_bytes'] : [];
+    let value = merged[sourceKey];
+    if ((value === undefined || value === null || value === '') && aliases.length) {
+      for (const alias of aliases) {
+        if (merged[alias] !== undefined && merged[alias] !== null && merged[alias] !== '') {
+          value = merged[alias];
+          break;
+        }
+      }
+    }
+    if (value === undefined || value === null || value === '') continue;
+    const scalar = typeof value === 'boolean' || typeof value === 'number' ? String(value) : `"${escapeYaml(String(value))}"`;
+    lines.push(`${childIndent}${yamlKey}: ${scalar}`);
+  }
+  const receiveBuffer = merged.maxReceiveBufferPerStream ?? merged['max-receive-buffer-per-stream'];
+  if (receiveBuffer !== undefined && receiveBuffer !== null && receiveBuffer !== '') {
+    lines.push(`${childIndent}max-receive-buffer-per-stream: ${Number(receiveBuffer)}`);
+  }
+  if (merged.headers && typeof merged.headers === 'object' && !Array.isArray(merged.headers)) {
+    lines.push(`${childIndent}headers:`);
+    for (const [key, value] of Object.entries(merged.headers)) {
+      lines.push(`${childIndent}  "${escapeYaml(key)}": "${escapeYaml(String(value))}"`);
+    }
+  }
+  const reuse = merged.xmux || merged.reuseSettings || merged['reuse-settings'];
+  if (reuse && typeof reuse === 'object' && !Array.isArray(reuse) && Object.keys(reuse).length) {
+    lines.push(`${childIndent}reuse-settings:`);
+    for (const [key, value] of Object.entries(reuse)) {
+      const yamlKey = key.includes('-') ? key : camelToKebab(key);
+      const scalar = typeof value === 'number' || typeof value === 'boolean' ? String(value) : `"${escapeYaml(String(value))}"`;
+      lines.push(`${childIndent}  ${yamlKey}: ${scalar}`);
+    }
+  }
+}
+
 function camelToKebab(str) {
   return String(str).replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
 }
@@ -366,67 +549,12 @@ function appendClashTransportOpts(lines, node, network, hostValue) {
   }
 
   if (network === 'xhttp') {
-    lines.push(`    xhttp-opts:`);
+    lines.push('    xhttp-opts:');
     lines.push(`      path: "${escapeYaml(node.path || '/')}"`);
-    if (hostValue) {
-      lines.push(`      host: "${escapeYaml(hostValue)}"`);
-    }
-    if (node.mode) {
-      lines.push(`      mode: "${escapeYaml(node.mode)}"`);
-    }
-
-    const extraObj = parseExtraJson(node.extra);
-    if (extraObj) {
-      if (extraObj.headers && typeof extraObj.headers === 'object') {
-        const entries = Object.entries(extraObj.headers);
-        if (entries.length) {
-          lines.push(`      headers:`);
-          for (const [k, v] of entries) {
-            lines.push(`        ${k}: "${escapeYaml(String(v))}"`);
-          }
-        }
-      }
-      if (typeof extraObj.noGRPCHeader === 'boolean') {
-        lines.push(`      no-grpc-header: ${extraObj.noGRPCHeader}`);
-      }
-      if (typeof extraObj.noSSEHeader === 'boolean') {
-        lines.push(`      no-sse-header: ${extraObj.noSSEHeader}`);
-      }
-      const paddingBytes =
-        extraObj.xPaddingBytes ??
-        extraObj['x-padding-bytes'] ??
-        extraObj.paddingBytes ??
-        extraObj.padding_bytes ??
-        node.xPaddingBytes;
-      if (paddingBytes !== undefined && paddingBytes !== '') {
-        lines.push(`      x-padding-bytes: "${escapeYaml(String(paddingBytes))}"`);
-      }
-      if (extraObj.scMaxEachPostBytes !== undefined && extraObj.scMaxEachPostBytes !== '') {
-        const val = typeof extraObj.scMaxEachPostBytes === 'number'
-          ? extraObj.scMaxEachPostBytes
-          : `"${escapeYaml(String(extraObj.scMaxEachPostBytes))}"`;
-        lines.push(`      sc-max-each-post-bytes: ${val}`);
-      }
-      if (extraObj.scMinPostsIntervalMs !== undefined && extraObj.scMinPostsIntervalMs !== '') {
-        const val = typeof extraObj.scMinPostsIntervalMs === 'number'
-          ? extraObj.scMinPostsIntervalMs
-          : `"${escapeYaml(String(extraObj.scMinPostsIntervalMs))}"`;
-        lines.push(`      sc-min-posts-interval-ms: ${val}`);
-      }
-      if (extraObj.xmux && typeof extraObj.xmux === 'object') {
-        const entries = Object.entries(extraObj.xmux);
-        if (entries.length) {
-          lines.push(`      reuse-settings:`);
-          for (const [k, v] of entries) {
-            const key = camelToKebab(k);
-            const val = typeof v === 'number' || typeof v === 'boolean' ? v : `"${escapeYaml(String(v))}"`;
-            lines.push(`        ${key}: ${val}`);
-          }
-        }
-      }
-    } else if (node.xPaddingBytes !== undefined && node.xPaddingBytes !== '') {
-      lines.push(`      x-padding-bytes: "${escapeYaml(String(node.xPaddingBytes))}"`);
-    }
+    if (hostValue) lines.push(`      host: "${escapeYaml(hostValue)}"`);
+    const extraObj = parseExtraJson(node.extra) || {};
+    appendXhttpFields(lines, { ...extraObj, mode: node.mode || extraObj.mode }, '      ', node.xPaddingBytes || '');
+    appendXhttpDownloadSettings(lines, extraObj.downloadSettings, '      ');
     return;
   }
 

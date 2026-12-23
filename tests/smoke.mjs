@@ -48,7 +48,27 @@ const xhttpExtra = encodeURIComponent(
   JSON.stringify({
     noGRPCHeader: true,
     scMaxEachPostBytes: 1000000,
+    xPaddingObfsMode: true,
+    xPaddingKey: 'x_padding',
+    xPaddingHeader: 'Referer',
+    xPaddingPlacement: 'queryInHeader',
+    xPaddingMethod: 'tokenish',
     xmux: { maxConcurrency: '16-32', hKeepAlivePeriod: 30 },
+    downloadSettings: {
+      path: '/download',
+      host: 'download.example.com',
+      maxReceiveBufferPerStream: 8388608,
+      xPaddingObfsMode: true,
+      xPaddingKey: 'x_padding',
+      xPaddingHeader: 'Referer',
+      xPaddingPlacement: 'queryInHeader',
+      xPaddingMethod: 'tokenish',
+      headers: { 'X-Download': 'yes' },
+      nameCertVerify: 'download.example.com',
+      clientFingerprint: 'chrome',
+      echOpts: { enable: true, queryServerName: 'cloudflare-ech.com' },
+      xmux: { maxConcurrency: '8-16', hKeepAlivePeriod: 0 },
+    },
   }),
 );
 const vlessXhttp = `vless://00000000-0000-4000-8000-000000000002@origin.example.com:443?type=xhttp&security=reality&sni=cdn.example.com&host=cdn.example.com&path=%2Fxhttp-path&mode=packet-up&fp=chrome&alpn=h2,http%2F1.1&pbk=test-pbk&sid=abcd&extra=${xhttpExtra}#xhttp-node`;
@@ -64,6 +84,23 @@ assert.match(clashXhttp, /mode: "packet-up"/);
 assert.match(clashXhttp, /no-grpc-header: true/);
 assert.match(clashXhttp, /sc-max-each-post-bytes: 1000000/);
 assert.match(clashXhttp, /reuse-settings:/);
+assert.match(clashXhttp, /x-padding-obfs-mode: true/);
+assert.match(clashXhttp, /x-padding-key: "x_padding"/);
+assert.match(clashXhttp, /x-padding-header: "Referer"/);
+assert.match(clashXhttp, /x-padding-placement: "queryInHeader"/);
+assert.match(clashXhttp, /x-padding-method: "tokenish"/);
+assert.match(clashXhttp, /download-settings:/);
+assert.match(clashXhttp, /path: "\/download"/);
+assert.match(clashXhttp, /max-concurrency: "8-16"/);
+assert.match(clashXhttp, /max-receive-buffer-per-stream: 8388608/);
+assert.match(clashXhttp, /download-settings:[\s\S]*x-padding-obfs-mode: true/);
+assert.match(clashXhttp, /download-settings:[\s\S]*x-padding-method: "tokenish"/);
+assert.match(clashXhttp, /fingerprint: "chrome"/);
+assert.match(clashXhttp, /"X-Download": "yes"/);
+assert.match(clashXhttp, /name-cert-verify: "download.example.com"/);
+assert.match(clashXhttp, /client-fingerprint: "chrome"/);
+assert.match(clashXhttp, /ech-opts:/);
+assert.match(clashXhttp, /query-server-name: "cloudflare-ech.com"/);
 assert.match(clashXhttp, /max-concurrency: "16-32"/);
 assert.match(clashXhttp, /h-keep-alive-period: 30/);
 assert.match(clashXhttp, /reality-opts:/);
@@ -118,6 +155,23 @@ assert.match(workerClashYaml, /host: "cdn\.example\.com"/);
 assert.match(workerClashYaml, /mode: "packet-up"/);
 assert.match(workerClashYaml, /no-grpc-header: true/);
 assert.match(workerClashYaml, /reuse-settings:/);
+assert.match(workerClashYaml, /x-padding-obfs-mode: true/);
+assert.match(workerClashYaml, /x-padding-key: "x_padding"/);
+assert.match(workerClashYaml, /x-padding-header: "Referer"/);
+assert.match(workerClashYaml, /x-padding-placement: "queryInHeader"/);
+assert.match(workerClashYaml, /x-padding-method: "tokenish"/);
+assert.match(workerClashYaml, /download-settings:/);
+assert.match(workerClashYaml, /path: "\/download"/);
+assert.match(workerClashYaml, /max-concurrency: "8-16"/);
+assert.match(workerClashYaml, /max-receive-buffer-per-stream: 8388608/);
+assert.match(workerClashYaml, /download-settings:[\s\S]*x-padding-obfs-mode: true/);
+assert.match(workerClashYaml, /download-settings:[\s\S]*x-padding-method: "tokenish"/);
+assert.match(workerClashYaml, /fingerprint: "chrome"/);
+assert.match(workerClashYaml, /"X-Download": "yes"/);
+assert.match(workerClashYaml, /name-cert-verify: "download.example.com"/);
+assert.match(workerClashYaml, /client-fingerprint: "chrome"/);
+assert.match(workerClashYaml, /ech-opts:/);
+assert.match(workerClashYaml, /query-server-name: "cloudflare-ech.com"/);
 assert.match(workerClashYaml, /client-fingerprint: "chrome"/);
 assert.match(workerClashYaml, /alpn: \["h2", "http\/1\.1"\]/);
 assert.match(workerClashYaml, /reality-opts:/);

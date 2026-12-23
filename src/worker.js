@@ -42,20 +42,74 @@ function escapeYaml(str = '') {
     .replace(/\n/g, ' ');
 }
 
+function toBoolean(value) {
+  const text = String(value || '').trim().toLowerCase();
+  return text === '1' || text === 'true' || text === 'yes';
+}
+
+function formatHostForUrl(host) {
+  const value = String(host || '').trim();
+  if (value.includes(':') && !value.startsWith('[')) {
+    return `[${value}]`;
+  }
+  return value;
+}
+
+function detectTarget(userAgent = '', explicitTarget = '') {
+  const target = String(explicitTarget || '').trim().toLowerCase();
+  if (target && target !== 'auto') {
+    return target;
+  }
+  const ua = String(userAgent || '').toLowerCase();
+  if (/clash|mihomo|stash|nekobox|meta/.test(ua)) {
+    return 'clash';
+  }
+  if (/surge/.test(ua)) {
+    return 'surge';
+  }
+  return 'raw';
+}
+
+function splitHostAndPort(input) {
+  const value = String(input || '').trim();
+  if (!value) return { server: '', port: undefined };
+
+  if (value.startsWith('[')) {
+    const match = value.match(/^\[([^\]]+)](?::(\d+))?$/);
+    if (match) {
+      return {
+        server: match[1],
+        port: match[2] ? Number(match[2]) : undefined,
+      };
+    }
+  }
+
+  const colonCount = (value.match(/:/g) || []).length;
+  if (colonCount > 1) {
+    return { server: value, port: undefined };
+  }
+
+  const match = value.match(/^(.*?)(?::(\d+))?$/);
+  return {
+    server: match?.[1] || value,
+    port: match?.[2] ? Number(match[2]) : undefined,
+  };
+}
+
 function parsePreferredEndpoints(input) {
   return String(input || '')
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
     .map((line) => {
-      const [raw, remark = ''] = line.split('#');
-      const value = raw.trim();
-      const hashRemark = remark.trim();
-      const match = value.match(/^(.*?)(?::(\d+))?$/);
+      const hashIndex = line.indexOf('#');
+      const raw = hashIndex >= 0 ? line.slice(0, hashIndex) : line;
+      const remark = hashIndex >= 0 ? line.slice(hashIndex + 1) : '';
+      const { server, port } = splitHostAndPort(raw);
       return {
-        server: match?.[1] || value,
-        port: match?.[2] ? Number(match[2]) : undefined,
-        remark: hashRemark,
+        server,
+        port,
+        remark: remark.trim(),
       };
     });
 }
@@ -63,40 +117,65 @@ function parsePreferredEndpoints(input) {
 function parseVmess(link) {
   const raw = link.slice('vmess://'.length).trim();
   const obj = JSON.parse(b64DecodeUtf8(raw));
+  const tlsVal = String(obj.tls || '').trim().toLowerCase();
   return {
     type: 'vmess',
     name: obj.ps || 'vmess',
     server: obj.add,
+    originalServer: obj.add,
     port: Number(obj.port || 443),
     uuid: obj.id,
+    aid: obj.aid ?? 0,
     cipher: obj.scy || 'auto',
     network: obj.net || 'ws',
-    tls: obj.tls === 'tls',
+    headerType: obj.type || 'none',
+    tls: tlsVal === 'tls' || tlsVal === 'xtls' || tlsVal === 'reality',
     host: obj.host || '',
     path: obj.path || '/',
     sni: obj.sni || obj.host || '',
     alpn: obj.alpn || '',
     fp: obj.fp || '',
+    allowInsecure: toBoolean(obj.allowInsecure),
   };
 }
 
 function parseUrlLike(link, type) {
   const u = new URL(link);
+  const params = Object.fromEntries(u.searchParams.entries());
+  const security = (u.searchParams.get('security') || (type === 'trojan' ? 'tls' : '')).toLowerCase();
   return {
     type,
     name: decodeURIComponent(u.hash.replace(/^#/, '')) || type,
     server: u.hostname,
+    originalServer: u.hostname,
     port: Number(u.port || 443),
     password: type === 'trojan' ? decodeURIComponent(u.username) : undefined,
     uuid: type === 'vless' ? decodeURIComponent(u.username) : undefined,
     network: u.searchParams.get('type') || 'tcp',
-    tls: (u.searchParams.get('security') || '').toLowerCase() === 'tls',
+    security,
+    tls: security === 'tls' || security === 'reality',
     host: u.searchParams.get('host') || u.searchParams.get('sni') || '',
     path: u.searchParams.get('path') || '/',
     sni: u.searchParams.get('sni') || u.searchParams.get('host') || '',
     fp: u.searchParams.get('fp') || '',
     alpn: u.searchParams.get('alpn') || '',
     flow: u.searchParams.get('flow') || '',
+    encryption: u.searchParams.get('encryption') || '',
+    serviceName: u.searchParams.get('serviceName') || '',
+    authority: u.searchParams.get('authority') || '',
+    mode: u.searchParams.get('mode') || '',
+    extra: u.searchParams.get('extra') || '',
+    xPaddingBytes:
+      u.searchParams.get('xPaddingBytes') ||
+      u.searchParams.get('x-padding-bytes') ||
+      u.searchParams.get('paddingBytes') ||
+      u.searchParams.get('padding_bytes') ||
+      '',
+    pbk: u.searchParams.get('pbk') || '',
+    sid: u.searchParams.get('sid') || '',
+    spx: u.searchParams.get('spx') || '',
+    allowInsecure: toBoolean(u.searchParams.get('allowInsecure') || u.searchParams.get('insecure')),
+    params,
   };
 }
 
@@ -142,13 +221,15 @@ function buildNodes(baseNodes, preferredEndpoints, options = {}) {
       if (prefix) nameParts.push(prefix);
       if (ep.remark) nameParts.push(ep.remark);
       else nameParts.push(String(counter));
+      const keepOriginalHost = options.keepOriginalHost !== false;
+      const fallbackHost = node.originalServer || '';
       output.push({
         ...node,
         name: nameParts.join(' | '),
         server: ep.server,
         port: ep.port || node.port,
-        host: options.keepOriginalHost ? node.host : '',
-        sni: options.keepOriginalHost ? node.sni : '',
+        host: keepOriginalHost ? (node.host || node.sni || fallbackHost) : '',
+        sni: keepOriginalHost ? (node.sni || node.host || fallbackHost) : '',
       });
     }
   }
@@ -162,10 +243,10 @@ function encodeVmess(node) {
     add: node.server,
     port: String(node.port),
     id: node.uuid,
-    aid: '0',
+    aid: String(node.aid ?? 0),
     scy: node.cipher || 'auto',
     net: node.network || 'ws',
-    type: 'none',
+    type: node.headerType || 'none',
     host: node.host || '',
     path: node.path || '/',
     tls: node.tls ? 'tls' : '',
@@ -173,32 +254,68 @@ function encodeVmess(node) {
     alpn: node.alpn || '',
     fp: node.fp || '',
   };
+  if (node.allowInsecure) obj.allowInsecure = 1;
   return 'vmess://' + b64EncodeUtf8(JSON.stringify(obj));
 }
 
+function setOrDeleteParam(params, key, value) {
+  if (value !== undefined && value !== null && String(value) !== '') {
+    params.set(key, String(value));
+  } else {
+    params.delete(key);
+  }
+}
+
 function encodeVless(node) {
-  const url = new URL(`vless://${encodeURIComponent(node.uuid)}@${node.server}:${node.port}`);
+  const url = new URL(`vless://${encodeURIComponent(node.uuid)}@${formatHostForUrl(node.server)}:${node.port}`);
+  if (node.params) {
+    for (const [k, v] of Object.entries(node.params)) {
+      url.searchParams.set(k, v);
+    }
+  }
   url.searchParams.set('type', node.network || 'ws');
-  if (node.tls) url.searchParams.set('security', 'tls');
-  if (node.host) url.searchParams.set('host', node.host);
-  if (node.sni) url.searchParams.set('sni', node.sni);
+  if (node.encryption) url.searchParams.set('encryption', node.encryption);
+  if (node.security) url.searchParams.set('security', node.security);
+  else if (node.tls) url.searchParams.set('security', 'tls');
+  setOrDeleteParam(url.searchParams, 'host', node.host);
+  setOrDeleteParam(url.searchParams, 'sni', node.sni);
   if (node.path) url.searchParams.set('path', node.path);
   if (node.alpn) url.searchParams.set('alpn', node.alpn);
   if (node.fp) url.searchParams.set('fp', node.fp);
   if (node.flow) url.searchParams.set('flow', node.flow);
+  if (node.serviceName) url.searchParams.set('serviceName', node.serviceName);
+  if (node.authority) url.searchParams.set('authority', node.authority);
+  if (node.mode) url.searchParams.set('mode', node.mode);
+  if (node.extra) url.searchParams.set('extra', node.extra);
+  if (node.pbk) url.searchParams.set('pbk', node.pbk);
+  if (node.sid) url.searchParams.set('sid', node.sid);
+  if (node.spx) url.searchParams.set('spx', node.spx);
+  if (node.allowInsecure) url.searchParams.set('allowInsecure', '1');
   url.hash = node.name;
   return url.toString();
 }
 
 function encodeTrojan(node) {
-  const url = new URL(`trojan://${encodeURIComponent(node.password)}@${node.server}:${node.port}`);
+  const url = new URL(`trojan://${encodeURIComponent(node.password)}@${formatHostForUrl(node.server)}:${node.port}`);
+  if (node.params) {
+    for (const [k, v] of Object.entries(node.params)) {
+      url.searchParams.set(k, v);
+    }
+  }
   if (node.network) url.searchParams.set('type', node.network);
-  if (node.tls) url.searchParams.set('security', 'tls');
-  if (node.host) url.searchParams.set('host', node.host);
-  if (node.sni) url.searchParams.set('sni', node.sni);
+  if (node.security) url.searchParams.set('security', node.security);
+  else if (node.tls) url.searchParams.set('security', 'tls');
+  setOrDeleteParam(url.searchParams, 'host', node.host);
+  setOrDeleteParam(url.searchParams, 'sni', node.sni);
   if (node.path) url.searchParams.set('path', node.path);
   if (node.alpn) url.searchParams.set('alpn', node.alpn);
   if (node.fp) url.searchParams.set('fp', node.fp);
+  if (node.serviceName) url.searchParams.set('serviceName', node.serviceName);
+  if (node.authority) url.searchParams.set('authority', node.authority);
+  if (node.pbk) url.searchParams.set('pbk', node.pbk);
+  if (node.sid) url.searchParams.set('sid', node.sid);
+  if (node.spx) url.searchParams.set('spx', node.spx);
+  if (node.allowInsecure) url.searchParams.set('allowInsecure', '1');
   url.hash = node.name;
   return url.toString();
 }
@@ -215,10 +332,151 @@ function renderRaw(nodes) {
   return b64EncodeUtf8(lines.join('\n'));
 }
 
+function normalizeClashNetwork(network = 'tcp') {
+  const lower = String(network || 'tcp').trim().toLowerCase();
+  if (lower === 'splithttp') return 'xhttp';
+  if (lower === 'raw') return 'tcp';
+  return lower || 'tcp';
+}
+
+function parseExtraJson(extra) {
+  if (!extra) return null;
+  if (typeof extra === 'object') return extra;
+  try {
+    const parsed = JSON.parse(String(extra));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function camelToKebab(str) {
+  return String(str).replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+}
+
+function appendClashTransportOpts(lines, node, network, hostValue) {
+  if (network === 'ws') {
+    lines.push(
+      `    ws-opts:`,
+      `      path: "${escapeYaml(node.path || '/')}"`,
+      `      headers:`,
+      `        Host: "${escapeYaml(hostValue)}"`
+    );
+    return;
+  }
+
+  if (network === 'xhttp') {
+    lines.push(`    xhttp-opts:`);
+    lines.push(`      path: "${escapeYaml(node.path || '/')}"`);
+    if (hostValue) {
+      lines.push(`      host: "${escapeYaml(hostValue)}"`);
+    }
+    if (node.mode) {
+      lines.push(`      mode: "${escapeYaml(node.mode)}"`);
+    }
+
+    const extraObj = parseExtraJson(node.extra);
+    if (extraObj) {
+      if (extraObj.headers && typeof extraObj.headers === 'object') {
+        const entries = Object.entries(extraObj.headers);
+        if (entries.length) {
+          lines.push(`      headers:`);
+          for (const [k, v] of entries) {
+            lines.push(`        ${k}: "${escapeYaml(String(v))}"`);
+          }
+        }
+      }
+      if (typeof extraObj.noGRPCHeader === 'boolean') {
+        lines.push(`      no-grpc-header: ${extraObj.noGRPCHeader}`);
+      }
+      if (typeof extraObj.noSSEHeader === 'boolean') {
+        lines.push(`      no-sse-header: ${extraObj.noSSEHeader}`);
+      }
+      const paddingBytes =
+        extraObj.xPaddingBytes ??
+        extraObj['x-padding-bytes'] ??
+        extraObj.paddingBytes ??
+        extraObj.padding_bytes ??
+        node.xPaddingBytes;
+      if (paddingBytes !== undefined && paddingBytes !== '') {
+        lines.push(`      x-padding-bytes: "${escapeYaml(String(paddingBytes))}"`);
+      }
+      if (extraObj.scMaxEachPostBytes !== undefined && extraObj.scMaxEachPostBytes !== '') {
+        const val = typeof extraObj.scMaxEachPostBytes === 'number'
+          ? extraObj.scMaxEachPostBytes
+          : `"${escapeYaml(String(extraObj.scMaxEachPostBytes))}"`;
+        lines.push(`      sc-max-each-post-bytes: ${val}`);
+      }
+      if (extraObj.scMinPostsIntervalMs !== undefined && extraObj.scMinPostsIntervalMs !== '') {
+        const val = typeof extraObj.scMinPostsIntervalMs === 'number'
+          ? extraObj.scMinPostsIntervalMs
+          : `"${escapeYaml(String(extraObj.scMinPostsIntervalMs))}"`;
+        lines.push(`      sc-min-posts-interval-ms: ${val}`);
+      }
+      if (extraObj.xmux && typeof extraObj.xmux === 'object') {
+        const entries = Object.entries(extraObj.xmux);
+        if (entries.length) {
+          lines.push(`      reuse-settings:`);
+          for (const [k, v] of entries) {
+            const key = camelToKebab(k);
+            const val = typeof v === 'number' || typeof v === 'boolean' ? v : `"${escapeYaml(String(v))}"`;
+            lines.push(`        ${key}: ${val}`);
+          }
+        }
+      }
+    } else if (node.xPaddingBytes !== undefined && node.xPaddingBytes !== '') {
+      lines.push(`      x-padding-bytes: "${escapeYaml(String(node.xPaddingBytes))}"`);
+    }
+    return;
+  }
+
+  if (network === 'grpc') {
+    lines.push(`    grpc-opts:`);
+    lines.push(`      grpc-service-name: "${escapeYaml(node.serviceName || '')}"`);
+    return;
+  }
+
+  if (network === 'http' || network === 'h2') {
+    lines.push(`    http-opts:`);
+    lines.push(`      path: ["${escapeYaml(node.path || '/')}"]`);
+    if (hostValue) {
+      lines.push(`      headers:`);
+      lines.push(`        Host: ["${escapeYaml(hostValue)}"]`);
+    }
+  }
+}
+
+function appendClashTlsExtras(lines, node) {
+  if (node.tls && node.allowInsecure) {
+    lines.push(`    skip-cert-verify: true`);
+  }
+  if (node.alpn) {
+    const alpnList = String(node.alpn)
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .map((item) => `"${escapeYaml(item)}"`);
+    if (alpnList.length) {
+      lines.push(`    alpn: [${alpnList.join(', ')}]`);
+    }
+  }
+  if (node.fp) {
+    lines.push(`    client-fingerprint: "${escapeYaml(node.fp)}"`);
+  }
+  if (node.security === 'reality' && node.pbk) {
+    lines.push(`    reality-opts:`);
+    lines.push(`      public-key: "${escapeYaml(node.pbk)}"`);
+    if (node.sid) {
+      lines.push(`      short-id: "${escapeYaml(node.sid)}"`);
+    }
+  }
+}
+
 function renderClash(nodes) {
   const proxies = nodes
     .map((node) => {
       if (node.type === 'vmess') {
+        const network = normalizeClashNetwork(node.network || 'ws');
         const lines = [
           `  - name: "${escapeYaml(node.name)}"`,
           `    type: vmess`,
@@ -229,26 +487,20 @@ function renderClash(nodes) {
           `    cipher: ${node.cipher || 'auto'}`,
           `    udp: true`,
           `    tls: ${node.tls ? 'true' : 'false'}`,
-          `    network: ${node.network || 'ws'}`,
+          `    network: ${network}`,
         ];
 
         if (node.sni) {
           lines.push(`    servername: "${escapeYaml(node.sni)}"`);
         }
-
-        if ((node.network || 'ws') === 'ws') {
-          lines.push(
-            `    ws-opts:`,
-            `      path: "${escapeYaml(node.path || '/')}"`,
-            `      headers:`,
-            `        Host: "${escapeYaml(node.host || node.sni || '')}"`
-          );
-        }
+        appendClashTlsExtras(lines, node);
+        appendClashTransportOpts(lines, node, network, node.host || node.sni || '');
 
         return lines.join('\n');
       }
 
       if (node.type === 'vless') {
+        const network = normalizeClashNetwork(node.network || 'ws');
         const lines = [
           `  - name: "${escapeYaml(node.name)}"`,
           `    type: vless`,
@@ -257,26 +509,23 @@ function renderClash(nodes) {
           `    uuid: ${node.uuid}`,
           `    udp: true`,
           `    tls: ${node.tls ? 'true' : 'false'}`,
-          `    network: ${node.network || 'ws'}`,
+          `    network: ${network}`,
         ];
 
+        if (node.flow) {
+          lines.push(`    flow: "${escapeYaml(node.flow)}"`);
+        }
         if (node.sni) {
           lines.push(`    servername: "${escapeYaml(node.sni)}"`);
         }
-
-        if ((node.network || 'ws') === 'ws') {
-          lines.push(
-            `    ws-opts:`,
-            `      path: "${escapeYaml(node.path || '/')}"`,
-            `      headers:`,
-            `        Host: "${escapeYaml(node.host || node.sni || '')}"`
-          );
-        }
+        appendClashTlsExtras(lines, node);
+        appendClashTransportOpts(lines, node, network, node.host || node.sni || '');
 
         return lines.join('\n');
       }
 
       if (node.type === 'trojan') {
+        const network = normalizeClashNetwork(node.network || 'tcp');
         const lines = [
           `  - name: "${escapeYaml(node.name)}"`,
           `    type: trojan`,
@@ -293,19 +542,12 @@ function renderClash(nodes) {
         if (node.tls !== false) {
           lines.push(`    tls: true`);
         }
+        appendClashTlsExtras(lines, node);
 
         if (node.network) {
-          lines.push(`    network: ${node.network}`);
+          lines.push(`    network: ${network}`);
         }
-
-        if (node.network === 'ws') {
-          lines.push(
-            `    ws-opts:`,
-            `      path: "${escapeYaml(node.path || '/')}"`,
-            `      headers:`,
-            `        Host: "${escapeYaml(node.host || node.sni || '')}"`
-          );
-        }
+        appendClashTransportOpts(lines, node, network, node.host || node.sni || '');
 
         return lines.join('\n');
       }
@@ -356,14 +598,38 @@ function renderClash(nodes) {
 }
 
 function renderSurge(nodes, baseUrl, accessToken) {
-  const proxies = nodes
-    .filter((node) => node.type === 'vmess' || node.type === 'trojan')
-    .map((node) => {
-      if (node.type === 'vmess') {
-        return `${node.name} = vmess, ${node.server}, ${node.port}, username=${node.uuid}, ws=true, ws-path=${node.path || '/'}, ws-headers=Host:${node.host || ''}, tls=${node.tls ? 'true' : 'false'}, sni=${node.sni || ''}`;
+  const supported = nodes.filter((node) => node.type === 'vmess' || node.type === 'trojan');
+  const proxies = supported.map((node) => {
+    const skipVerify = node.allowInsecure ? 'true' : 'false';
+    if (node.type === 'vmess') {
+      const params = [
+        `username=${node.uuid}`,
+        `vmess-aead=true`,
+        `tls=${node.tls ? 'true' : 'false'}`,
+        `skip-cert-verify=${skipVerify}`,
+      ];
+      if (node.sni) params.push(`sni=${node.sni}`);
+      if (node.network === 'ws') {
+        params.push('ws=true');
+        params.push(`ws-path=${node.path || '/'}`);
+        if (node.host) params.push(`ws-headers=Host:"${node.host}"`);
       }
-      return `${node.name} = trojan, ${node.server}, ${node.port}, password=${node.password || ''}, sni=${node.sni || ''}`;
-    });
+      return `${node.name} = vmess, ${formatHostForUrl(node.server)}, ${node.port}, ${params.join(', ')}`;
+    }
+    const params = [
+      `password=${node.password || ''}`,
+      `skip-cert-verify=${skipVerify}`,
+    ];
+    if (node.sni) params.push(`sni=${node.sni}`);
+    if (node.network === 'ws') {
+      params.push('ws=true');
+      params.push(`ws-path=${node.path || '/'}`);
+      if (node.host) params.push(`ws-headers=Host:"${node.host}"`);
+    }
+    return `${node.name} = trojan, ${formatHostForUrl(node.server)}, ${node.port}, ${params.join(', ')}`;
+  });
+
+  const groupMembers = supported.length ? supported.map((n) => n.name).join(', ') : 'DIRECT';
 
   return [
     '[General]',
@@ -373,11 +639,7 @@ function renderSurge(nodes, baseUrl, accessToken) {
     ...proxies,
     '',
     '[Proxy Group]',
-    'Proxy = select, ' +
-      nodes
-        .filter((n) => n.type === 'vmess' || n.type === 'trojan')
-        .map((n) => n.name)
-        .join(', '),
+    `Proxy = select, ${groupMembers}`,
     '',
     '[Rule]',
     'FINAL,Proxy',
@@ -526,7 +788,7 @@ function validateAccessToken(url, env) {
   return { ok: true };
 }
 
-async function handleSub(url, env) {
+async function handleSub(request, url, env) {
   const tokenCheck = validateAccessToken(url, env);
   if (!tokenCheck.ok) return tokenCheck.response;
 
@@ -538,7 +800,7 @@ async function handleSub(url, env) {
 
   const record = JSON.parse(raw);
   const nodes = record.nodes || [];
-  const target = (url.searchParams.get('target') || 'raw').toLowerCase();
+  const target = detectTarget(request.headers.get('user-agent') || '', url.searchParams.get('target') || '');
 
   if (target === 'clash') {
     return text(renderClash(nodes), 200, 'text/yaml; charset=utf-8');
@@ -572,7 +834,7 @@ export default {
     }
 
     if (request.method === 'GET' && url.pathname.startsWith('/sub/')) {
-      return handleSub(url, env);
+      return handleSub(request, url, env);
     }
 
     return env.ASSETS.fetch(request);

@@ -362,6 +362,11 @@ export function renderVlessUri(node) {
   setQueryParam(params, 'flow', node.flow || '');
   setQueryParam(params, 'serviceName', node.serviceName || '');
   setQueryParam(params, 'authority', node.authority || '');
+  setQueryParam(params, 'mode', node.mode || '');
+  setQueryParam(params, 'extra', node.extra || '');
+  setQueryParam(params, 'pbk', node.pbk || '');
+  setQueryParam(params, 'sid', node.sid || '');
+  setQueryParam(params, 'spx', node.spx || '');
   const hash = node.name ? `#${encodeURIComponent(node.name)}` : '';
   return `vless://${encodeURIComponent(node.uuid)}@${formatHostForUrl(node.server)}:${node.port}?${params.toString()}${hash}`;
 }
@@ -381,6 +386,11 @@ export function renderTrojanUri(node) {
   setQueryParam(params, 'fp', node.fp || '');
   setQueryParam(params, 'serviceName', node.serviceName || '');
   setQueryParam(params, 'authority', node.authority || '');
+  setQueryParam(params, 'mode', node.mode || '');
+  setQueryParam(params, 'extra', node.extra || '');
+  setQueryParam(params, 'pbk', node.pbk || '');
+  setQueryParam(params, 'sid', node.sid || '');
+  setQueryParam(params, 'spx', node.spx || '');
   const hash = node.name ? `#${encodeURIComponent(node.name)}` : '';
   return `trojan://${encodeURIComponent(node.password)}@${formatHostForUrl(node.server)}:${node.port}?${params.toString()}${hash}`;
 }
@@ -484,6 +494,18 @@ function parseVlessUri(uri) {
     serviceName: String(params.serviceName || '').trim(),
     authority: String(params.authority || '').trim(),
     encryption: String(params.encryption || 'none').trim() || 'none',
+    mode: String(params.mode || '').trim(),
+    extra: String(params.extra || '').trim(),
+    xPaddingBytes: String(
+      params.xPaddingBytes ||
+      params['x-padding-bytes'] ||
+      params.paddingBytes ||
+      params.padding_bytes ||
+      '',
+    ).trim(),
+    pbk: String(params.pbk || '').trim(),
+    sid: String(params.sid || '').trim(),
+    spx: String(params.spx || '').trim(),
     params,
   };
 }
@@ -604,11 +626,19 @@ function renderClashProxy(node) {
       lines.push(`    client-fingerprint: ${yamlQuote(node.fp)}`);
     }
     lines.push(`    skip-cert-verify: ${node.allowInsecure ? 'true' : 'false'}`);
+    if (node.security === 'reality' && node.pbk) {
+      lines.push('    reality-opts:');
+      lines.push(`      public-key: ${yamlQuote(node.pbk)}`);
+      if (node.sid) {
+        lines.push(`      short-id: ${yamlQuote(node.sid)}`);
+      }
+    }
   }
 
-  lines.push(`    network: ${node.network || 'tcp'}`);
+  const network = normalizeClashNetwork(node.network || 'tcp');
+  lines.push(`    network: ${network}`);
 
-  if (node.network === 'ws') {
+  if (network === 'ws') {
     lines.push('    ws-opts:');
     lines.push(`      path: ${yamlQuote(node.path || '/')}`);
     if (node.hostHeader) {
@@ -617,12 +647,76 @@ function renderClashProxy(node) {
     }
   }
 
-  if (node.network === 'grpc') {
+  if (network === 'xhttp') {
+    lines.push('    xhttp-opts:');
+    lines.push(`      path: ${yamlQuote(node.path || '/')}`);
+    const host = node.hostHeader || getEffectiveTlsHost(node);
+    if (host) {
+      lines.push(`      host: ${yamlQuote(host)}`);
+    }
+    if (node.mode) {
+      lines.push(`      mode: ${yamlQuote(node.mode)}`);
+    }
+    const extraObj = parseExtraJson(node.extra);
+    if (extraObj) {
+      if (extraObj.headers && typeof extraObj.headers === 'object') {
+        const entries = Object.entries(extraObj.headers);
+        if (entries.length) {
+          lines.push('      headers:');
+          for (const [k, v] of entries) {
+            lines.push(`        ${k}: ${yamlQuote(String(v))}`);
+          }
+        }
+      }
+      if (typeof extraObj.noGRPCHeader === 'boolean') {
+        lines.push(`      no-grpc-header: ${extraObj.noGRPCHeader}`);
+      }
+      if (typeof extraObj.noSSEHeader === 'boolean') {
+        lines.push(`      no-sse-header: ${extraObj.noSSEHeader}`);
+      }
+      const paddingBytes =
+        extraObj.xPaddingBytes ??
+        extraObj['x-padding-bytes'] ??
+        extraObj.paddingBytes ??
+        extraObj.padding_bytes ??
+        node.xPaddingBytes;
+      if (paddingBytes !== undefined && paddingBytes !== '') {
+        lines.push(`      x-padding-bytes: ${yamlQuote(String(paddingBytes))}`);
+      }
+      if (extraObj.scMaxEachPostBytes !== undefined && extraObj.scMaxEachPostBytes !== '') {
+        const val = typeof extraObj.scMaxEachPostBytes === 'number'
+          ? extraObj.scMaxEachPostBytes
+          : yamlQuote(String(extraObj.scMaxEachPostBytes));
+        lines.push(`      sc-max-each-post-bytes: ${val}`);
+      }
+      if (extraObj.scMinPostsIntervalMs !== undefined && extraObj.scMinPostsIntervalMs !== '') {
+        const val = typeof extraObj.scMinPostsIntervalMs === 'number'
+          ? extraObj.scMinPostsIntervalMs
+          : yamlQuote(String(extraObj.scMinPostsIntervalMs));
+        lines.push(`      sc-min-posts-interval-ms: ${val}`);
+      }
+      if (extraObj.xmux && typeof extraObj.xmux === 'object') {
+        const entries = Object.entries(extraObj.xmux);
+        if (entries.length) {
+          lines.push('      reuse-settings:');
+          for (const [k, v] of entries) {
+            const key = camelToKebab(k);
+            const val = typeof v === 'number' || typeof v === 'boolean' ? v : yamlQuote(String(v));
+            lines.push(`        ${key}: ${val}`);
+          }
+        }
+      }
+    } else if (node.xPaddingBytes !== undefined && node.xPaddingBytes !== '') {
+      lines.push(`      x-padding-bytes: ${yamlQuote(String(node.xPaddingBytes))}`);
+    }
+  }
+
+  if (network === 'grpc') {
     lines.push('    grpc-opts:');
     lines.push(`      grpc-service-name: ${yamlQuote(node.serviceName || '')}`);
   }
 
-  if (node.network === 'http' || node.network === 'h2') {
+  if (network === 'http' || network === 'h2') {
     lines.push('    http-opts:');
     lines.push(`      path: [${yamlQuote(node.path || '/')}]`);
     if (node.hostHeader) {
@@ -753,6 +847,36 @@ function setQueryParam(params, key, value) {
   } else {
     params.delete(key);
   }
+}
+
+function normalizeClashNetwork(network = 'tcp') {
+  const lower = String(network || 'tcp').trim().toLowerCase();
+  if (lower === 'splithttp') {
+    return 'xhttp';
+  }
+  if (lower === 'raw') {
+    return 'tcp';
+  }
+  return lower || 'tcp';
+}
+
+function parseExtraJson(extra) {
+  if (!extra) {
+    return null;
+  }
+  if (typeof extra === 'object') {
+    return extra;
+  }
+  try {
+    const parsed = JSON.parse(String(extra));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function camelToKebab(str) {
+  return String(str).replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
 }
 
 function yamlQuote(value) {
